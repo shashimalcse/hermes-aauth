@@ -1,0 +1,74 @@
+# hermes-aauth
+
+AAuth agent identity for [Hermes Agent](https://github.com/NousResearch/hermes-agent):
+keys, the agent-provider client and request signing, in Python.
+
+Specs: `draft-hardt-oauth-aauth-protocol-11`, `draft-hardt-aauth-bootstrap-02`,
+`draft-hardt-httpbis-signature-key-09`. HTTP message signing (RFC 9421 and the
+`Signature-Key` header) comes from [`aauth-signing`](https://pypi.org/project/aauth-signing/).
+
+Status: **phase 1**, the core only. The `hermes aauthd` daemon, the MCP client integration and the `hermes aauth` CLI
+come in later phases. It is a standalone package, not part of the Hermes tree, because
+Hermes' contributor rules ask for third-party integrations to ship as plugin repos.
+
+## Modules
+
+| Module | What it does |
+|---|---|
+| `keys` | Ed25519 durable and ephemeral keys. `save` writes 0600 into a 0700 folder and never overwrites; `load` never creates. Also JWKs, RFC 7638 thumbprints and `urn:jkt:sha-256:` URNs |
+| `jose` | Compact JWS with the fully specified `alg: "Ed25519"`; refuses the polymorphic `EdDSA` |
+| `provider` | Agent-provider client: metadata, enrollment (`hwk`), two-key refresh (`jkt-jwt` with a naming JWT from the durable key to a new ephemeral key) |
+| `tokens` | Agent-token cache keyed on the token's `exp` claim and the wall clock, refreshed 5 minutes before expiry; `invalidate()` after `expired_jwt` / `revoked_jwt` |
+| `signer` | Signs a request as the agent (`Signature-Key: sig=jwt`). Covers `@method @authority @path signature-key`, plus `content-digest` and `content-type` when there is a body, plus any components a resource asks for |
+| `challenge` | Reads `AAuth-Requirement` and `Signature-Error` and decides: retry (with a fresh token or more components) or fail |
+| `compat` | Works around an `aauth-signing` bug (below) |
+
+## Use
+
+```python
+from hermes_aauth import keys, signer
+from hermes_aauth.provider import ProviderClient
+from hermes_aauth.tokens import TokenCache
+
+ap = ProviderClient("http://127.0.0.1:8070")
+
+durable = keys.generate()
+keys.save(durable, path)                                  # once
+ap.enroll(durable, {"enroll_code": code, "name": "hermes"})
+
+ephemeral = keys.generate()                               # per process
+tokens = TokenCache(lambda: ap.refresh(durable, ephemeral))
+headers |= signer.sign("POST", url, headers, body, ephemeral, tokens.get())
+```
+
+Endpoint paths default to aauth-go's (`/ap/token`, `/ap/refresh`). Bootstrap -02 leaves
+them to each provider, so pass `token_path` / `refresh_path` for another one.
+
+## Tests
+
+```bash
+pip install -e '.[dev]' && pytest
+```
+
+The unit tests cover keys, JWS, the naming JWT, signature encoding, signing (checked by
+rebuilding the RFC 9421 signature base), challenge decisions and the token cache.
+
+`scripts/interop.py` checks the core against the Go agent provider (built on
+[aauth-go](https://github.com/aauth-dev/aauth-go)'s `agentprovider`) and a Go notes MCP server
+behind aauth-go's `ResourceGuard`, both run locally: enroll, refresh, signed MCP `initialize`,
+then `whoami`.
+
+```bash
+python scripts/interop.py --code <one-time code> --state DIR   # first run: enroll
+python scripts/interop.py --state DIR                          # later runs: reuse the key
+```
+
+## Known interop issues
+
+* **aauth-signing 0.2.0 encodes `Signature` as base64url without padding.** RFC 9421 makes
+  the value an RFC 8941 Byte Sequence, which is standard base64. Strict verifiers such as
+  aauth-go reject every such signature with `invalid_signature`. `compat.fix_signature_headers`
+  re-encodes the value. To be reported upstream.
+* **aauth-go's TokenSource tracks expiry on Go's monotonic clock**, which stops while a Mac
+  sleeps, so it kept presenting expired tokens after a sleep. `tokens.TokenCache` uses the
+  token's `exp` and the wall clock instead.
