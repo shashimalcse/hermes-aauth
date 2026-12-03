@@ -1,189 +1,182 @@
-"""Tests for the MCP-client side: signing through the daemon, challenges, token re-read, startup
-errors, and the daemon's view of Hermes' config."""
+"""The MCP client side against a fake agentkeyd (unix socket) and a fake agentkey CLI."""
 
 from __future__ import annotations
 
 import asyncio
+import json
+import socketserver
+import stat
 import tempfile
 import threading
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import httpx
 import pytest
 
-from hermes_aauth import client, daemon, jose, keys
-from hermes_aauth.provider import TokenResponse
-from hermes_aauth.tokens import TokenCache
+from hermes_aauth import client
 
 SERVER = "https://notes.example/mcp"
 
 
-def _agent_token() -> str:
-    return jose.encode({"alg": "Ed25519", "typ": "aa-agent+jwt"},
-                       {"sub": "aauth:hermes@ap.example", "exp": 4_000_000_000}, keys.generate())
+class FakeAgentKeyd:
+    """Answers /v1/identities/<id>/aauth/{sign-request,challenge} for one token."""
 
+    def __init__(self, sock: Path, identity: str = "hermes", token: str = "tok-1"):
+        self.identity, self.token, self.calls = identity, token, []
+        outer = self
 
-class Running:
-    """A daemon Service served on a unix socket, with its API token written to a file."""
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
 
-    def __init__(self, state: Path, token: str = "tok-1"):
-        self.fetches = 0
-        self.state = state
-        self.sock = state / "aauthd.sock"
-        self.start(token)
+            def address_string(self):
+                return "unix"
 
-    def _fetch(self) -> TokenResponse:
-        self.fetches += 1
-        return TokenResponse(_agent_token(), 3600)
+            def log_message(self, *a):
+                pass
 
-    def start(self, token: str) -> None:
-        svc = daemon.Service(enrollment=daemon.Enrollment("https://ap.example", "aauth:hermes@ap.example"),
-                             ephemeral=keys.generate(), tokens=TokenCache(self._fetch),
-                             servers=[SERVER], api_token=token)
-        self.server = daemon.bind_socket(self.sock, svc)
-        (self.state / "api-token").write_text(token)
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.headers.get("Authorization") != f"AgentKey {outer.token}":
+                    return self._reply(401, {"error": "wrong token"})
+                prefix = f"/v1/identities/{outer.identity}/aauth/"
+                if not self.path.startswith(prefix):
+                    return self._reply(404, {"error": "no such identity"})
+                op = self.path[len(prefix):]
+                outer.calls.append((op, body))
+                if op == "sign-request":
+                    n = sum(1 for c in outer.calls if c[0] == "sign-request")
+                    return self._reply(200, {"headers": {"Signature": f"sig=:{n}:", "Signature-Input": "sig=()",
+                                                         "Signature-Key": f'sig=jwt;jwt="t{n}"'}})
+                if op == "challenge":
+                    retry = "signature-error" in {k.lower() for k in body["headers"]}
+                    return self._reply(200, {"action": "retry" if retry else "fail", "reason": "test"})
+                return self._reply(404, {"error": "no route"})
+
+            def _reply(self, status, data):
+                raw = json.dumps(data).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+            daemon_threads = True
+
+        self.server = Server(str(sock), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
-    def stop(self) -> None:
+    def stop(self):
         self.server.shutdown()
         self.server.server_close()
-        self.sock.unlink(missing_ok=True)
 
 
 @pytest.fixture
-def state():
+def tmp():
     with tempfile.TemporaryDirectory(dir="/tmp") as d:  # short path: unix socket limit
         yield Path(d)
 
 
-def _config(state: Path, **extra) -> dict:
-    return {"url": SERVER, "auth": "aauth", "aauth": {"state": str(state), **extra}}
+def fake_agentkey(tmp: Path) -> tuple[str, Path]:
+    """A fake agentkey CLI that records its arguments, one call per line."""
+    log = tmp / "agentkey.calls"
+    script = tmp / "agentkey"
+    script.write_text(f'#!/bin/sh\necho "$@" >> {log}\n')
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    return str(script), log
 
 
-def _run(auth, handler, *requests):
+def settings(tmp: Path, **extra) -> dict:
+    binary, _ = fake_agentkey(tmp)
+    (tmp / "home" / "aauth").mkdir(parents=True, exist_ok=True)
+    (tmp / "home" / "aauth" / "agentkey.token").write_text("tok-1")
+    return {"socket": str(tmp / "ak.sock"), "agentkey": binary, **extra}
+
+
+def _run(auth, handler, n=1):
     async def go():
         async with httpx.AsyncClient(auth=auth, transport=httpx.MockTransport(handler)) as http:
-            return [await http.post(SERVER, content=body, headers={"Content-Type": "application/json"})
-                    for body in requests]
+            return [await http.post(SERVER, content=b'{"jsonrpc":"2.0"}',
+                                    headers={"Content-Type": "application/json"}) for _ in range(n)]
     return asyncio.run(go())
 
 
-def test_requests_are_signed_by_the_daemon(state):
-    d = Running(state)
+def test_requests_are_signed_and_the_server_synced_once(tmp):
+    daemon = FakeAgentKeyd(tmp / "ak.sock")
     seen = []
-
-    def resource(request):
-        seen.append(request)
-        return httpx.Response(200, json={})
-
     try:
-        auth = client.build_auth("notes", _config(state), httpx, hermes_home=state.parent)
-        (res,) = _run(auth, resource, b'{"jsonrpc":"2.0","id":1,"method":"initialize"}')
+        auth = client.build_auth("notes", {"url": SERVER, "auth": "aauth"}, httpx, tmp / "home", settings(tmp))
+        res = _run(auth, lambda r: seen.append(dict(r.headers)) or httpx.Response(200), n=2)
     finally:
-        d.stop()
+        daemon.stop()
+    assert [r.status_code for r in res] == [200, 200]
+    assert seen[0]["signature-key"] == 'sig=jwt;jwt="t1"'
+    op, body = daemon.calls[0]
+    assert op == "sign-request" and body["url"] == SERVER and body["body"]  # base64 of the exact body
+    assert (tmp / "agentkey.calls").read_text().splitlines() == [f"aauth servers hermes add {SERVER}"]
+
+
+def test_challenge_retry_signs_again(tmp):
+    daemon = FakeAgentKeyd(tmp / "ak.sock")
+    responses = iter([httpx.Response(401, headers={"Signature-Error": "error=expired_jwt"}), httpx.Response(200)])
+    try:
+        auth = client.build_auth("notes", {"url": SERVER}, httpx, tmp / "home", settings(tmp))
+        (res,) = _run(auth, lambda r: next(responses))
+    finally:
+        daemon.stop()
     assert res.status_code == 200
-    h = seen[0].headers
-    assert h["signature-key"].startswith("sig=jwt;jwt=") and h["content-digest"].startswith("sha-256=:")
-    assert '"content-digest"' in h["signature-input"]
+    assert [op for op, _ in daemon.calls] == ["sign-request", "challenge", "sign-request"]
 
 
-def test_expired_token_challenge_refreshes_and_resends(state):
-    d = Running(state)
-    calls = []
-
-    def resource(request):
-        calls.append(request.headers["signature-key"])  # the same Request object is resent
-        if len(calls) == 1:
-            return httpx.Response(401, headers={"Signature-Error": "error=expired_jwt"})
-        return httpx.Response(200, json={})
-
+def test_token_is_read_again_after_a_new_grant(tmp):
+    daemon = FakeAgentKeyd(tmp / "ak.sock")
+    s = settings(tmp)
     try:
-        auth = client.build_auth("notes", _config(state), httpx, hermes_home=state.parent)
-        (res,) = _run(auth, resource, b"{}")
+        auth = client.build_auth("notes", {"url": SERVER}, httpx, tmp / "home", s)
+        _run(auth, lambda r: httpx.Response(200))
+        daemon.token = "tok-2"  # `hermes aauth sync` granted a new token
+        (tmp / "home" / "aauth" / "agentkey.token").write_text("tok-2")
+        (res,) = _run(auth, lambda r: httpx.Response(200))
     finally:
-        d.stop()
-    assert res.status_code == 200 and len(calls) == 2 and d.fetches == 2
-    assert calls[0] != calls[1]  # signed again with a fresh agent token
+        daemon.stop()
+    assert res.status_code == 200
 
 
-def test_unmet_challenge_returns_the_401(state):
-    d = Running(state)
-    try:
-        auth = client.build_auth("notes", _config(state), httpx, hermes_home=state.parent)
-        (res,) = _run(auth, lambda r: httpx.Response(401, headers={"AAuth-Requirement": "requirement=approval"}),
-                      b"{}")
-    finally:
-        d.stop()
-    assert res.status_code == 401
+def test_missing_token_says_how_to_get_one(tmp):
+    s = settings(tmp)
+    (tmp / "home" / "aauth" / "agentkey.token").unlink()
+    auth = client.build_auth("notes", {"url": SERVER}, httpx, tmp / "home", s)
+    with pytest.raises(client.AAuthError, match="enroll, import or sync"):
+        _run(auth, lambda r: httpx.Response(200))
 
 
-def test_api_token_is_read_again_after_a_daemon_restart(state):
-    d = Running(state, token="tok-1")
-    auth = client.build_auth("notes", _config(state), httpx, hermes_home=state.parent)
-    ok = lambda r: httpx.Response(200, json={})  # noqa: E731
-
-    async def go():
-        async with httpx.AsyncClient(auth=auth, transport=httpx.MockTransport(ok)) as http:
-            first = await http.post(SERVER, content=b"{}")
-            d.stop()
-            d.start("tok-2")  # a restarted daemon writes a new token
-            second = await http.post(SERVER, content=b"{}")
-            return first, second
-
-    try:
-        first, second = asyncio.run(go())
-    finally:
-        d.stop()
-    assert first.status_code == second.status_code == 200
-
-
-def test_without_a_daemon_or_identity_the_error_says_how_to_enroll(state):
-    auth = client.build_auth("notes", _config(state), httpx, hermes_home=state.parent)
-    with pytest.raises(client.AAuthError, match="enroll"):
-        _run(auth, lambda r: httpx.Response(200), b"{}")
-
-
-def test_without_autostart_a_missing_daemon_is_an_error(state):
-    keys.save(keys.generate(), state / "durable.key")
-    auth = client.build_auth("notes", _config(state, autostart=False), httpx, hermes_home=state.parent)
+def test_no_daemon_runs_agentkey_start(tmp):
+    s = settings(tmp)
+    auth = client.build_auth("notes", {"url": SERVER}, httpx, tmp / "home", s)
     with pytest.raises(client.AAuthError, match="not running"):
-        _run(auth, lambda r: httpx.Response(200), b"{}")
+        _run(auth, lambda r: httpx.Response(200))
+    assert (tmp / "agentkey.calls").read_text().splitlines()[-1] == "start"
 
 
-def test_settings_default_to_the_hermes_home(tmp_path):
-    s = client.Settings.from_config({"auth": "aauth"}, tmp_path)
-    assert (s.state, s.socket, s.token_file, s.autostart) == (
-        tmp_path / "aauth", tmp_path / "aauth" / "aauthd.sock", tmp_path / "aauth" / "api-token", True)
+def test_no_daemon_and_no_autostart(tmp):
+    s = settings(tmp, autostart=False)
+    auth = client.build_auth("notes", {"url": SERVER}, httpx, tmp / "home", s)
+    with pytest.raises(client.AAuthError, match="not running"):
+        _run(auth, lambda r: httpx.Response(200))
+    assert "start" not in (tmp / "agentkey.calls").read_text().split()
 
 
-# --- the daemon's view of Hermes' config ----------------------------------------------------
-
-CONFIG = """
-mcp_servers:
-  notes: {url: "https://notes.example/mcp", auth: aauth}
-  other: {url: "https://other.example/mcp", auth: oauth}
-  local: {command: npx}
-"""
+def test_missing_agentkey_binary(tmp, monkeypatch):
+    monkeypatch.setattr(client, "find_agentkey", lambda configured=None: None)
+    s = client.Settings.from_config({}, tmp)
+    with pytest.raises(client.AAuthError, match="not installed"):
+        client.run_agentkey(s, "status")
 
 
-def test_hermes_aauth_servers_selects_auth_aauth(tmp_path):
-    (tmp_path / "config.yaml").write_text(CONFIG)
-    assert daemon.hermes_aauth_servers(tmp_path) == ["https://notes.example/mcp"]
-    assert daemon.hermes_aauth_servers(tmp_path / "missing") == []
-
-
-def test_a_server_added_to_the_config_is_signed_without_a_restart(tmp_path):
-    import os
-    cfg = tmp_path / "config.yaml"
-    cfg.write_text(CONFIG)
-    watch = daemon.ConfigWatch(tmp_path, [])
-    svc = daemon.Service(enrollment=daemon.Enrollment("https://ap.example", "aauth:h@ap.example"),
-                         ephemeral=keys.generate(), tokens=TokenCache(lambda: TokenResponse(_agent_token(), 3600)),
-                         servers=watch.current(), api_token="t", reload=watch)
-    sign = lambda url: svc.handle("POST", "/v1/sign", {daemon.TOKEN_HEADER: "t"},  # noqa: E731
-                                  f'{{"method":"GET","url":"{url}","headers":{{}}}}'.encode())[0]
-    assert sign("https://new.example/mcp") == 403
-    cfg.write_text(CONFIG + '  new: {url: "https://new.example/mcp", auth: aauth}\n')
-    st = cfg.stat()
-    os.utime(cfg, (st.st_atime, st.st_mtime + 5))  # make sure the mtime moves
-    assert sign("https://new.example/mcp") == 200
+def test_settings_identity_and_precedence(tmp):
+    assert client.Settings.from_config({}, tmp / "home").identity == "hermes"
+    assert client.Settings.from_config({}, tmp / "home" / "profiles" / "work").identity == "hermes-work"
+    s = client.Settings.from_config({"aauth": {"identity": "srv"}}, tmp, {"identity": "plugin", "autostart": False})
+    assert s.identity == "srv" and s.autostart is False
+    assert s.token_file == tmp / "aauth" / "agentkey.token"

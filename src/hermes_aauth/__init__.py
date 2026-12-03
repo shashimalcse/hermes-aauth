@@ -1,17 +1,11 @@
-"""AAuth agent identity for Hermes Agent (draft-hardt-oauth-aauth-protocol-11,
-draft-hardt-aauth-bootstrap-02).
+"""AAuth agent identity for Hermes Agent, held by agentkeyd (the ``agentkey`` service).
 
-The pieces an agent needs, independent of where they run:
+Hermes never holds a key. The keys, the agent provider client and the AAuth signing live in
+agentkeyd; this package is the Hermes side:
 
-* :mod:`hermes_aauth.keys`      durable and ephemeral Ed25519 keys, JWKs, thumbprints
-* :mod:`hermes_aauth.jose`      compact JWS encode/decode (fully specified alg "Ed25519")
-* :mod:`hermes_aauth.provider`  agent-provider client: enrollment (hwk), two-key refresh (jkt-jwt)
-* :mod:`hermes_aauth.tokens`    agent-token cache on the wall clock (survives sleep)
-* :mod:`hermes_aauth.signer`    sign a request as the agent (jwt scheme)
-* :mod:`hermes_aauth.challenge` read AAuth-Requirement / Signature-Error and decide what to do
-* :mod:`hermes_aauth.daemon`    ``hermes-aauthd``: holds the keys, signs over a unix socket
-
-HTTP signing itself is aauth-signing's (RFC 9421 and the Signature-Key header).
+* :mod:`hermes_aauth.plugin`  the Hermes plugin: the ``aauth`` MCP auth provider and ``hermes aauth``
+* :mod:`hermes_aauth.client`  the ``httpx.Auth`` that has agentkeyd sign each MCP request
+* :mod:`hermes_aauth.cli`     ``hermes aauth enroll / import / sync / status / start / stop / logs / retire``
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

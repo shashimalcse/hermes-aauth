@@ -2,7 +2,7 @@
 
 Installed as a directory plugin (``hermes plugins install shashimalcse/hermes-aauth``) or a pip
 entry point (``aauth`` in ``hermes_agent.plugins``), enabled with ``plugins.enabled: [aauth]``.
-An HTTP MCP server with ``auth: aauth`` then has every request signed by hermes-aauthd (see
+An HTTP MCP server with ``auth: aauth`` then has every request signed by agentkeyd (see
 :mod:`hermes_aauth.client`). Settings live in ``plugins.entries.aauth.settings`` (``plugin.yaml``
 declares them). This module imports Hermes and is only loaded inside it.
 """
@@ -16,7 +16,7 @@ from tools.mcp.auth_provider import MCPAuthProvider
 
 from hermes_aauth import cli, client
 
-SETTINGS = ("provider", "state", "autostart")
+SETTINGS = ("provider", "identity", "agentkey", "autostart")
 
 
 class AAuthMCPAuthProvider(MCPAuthProvider):
@@ -29,7 +29,7 @@ class AAuthMCPAuthProvider(MCPAuthProvider):
 
     @property
     def display_name(self) -> str:
-        return "AAuth (each request signed by hermes-aauthd)"
+        return "AAuth (each request signed by agentkeyd)"
 
     def build_auth(self, server_name: str, config: Mapping[str, Any], httpx_module: Any) -> Any:
         # The home of the profile this server belongs to: one process can serve several.
@@ -42,10 +42,10 @@ def register(ctx) -> None:
 
     ctx.register_mcp_auth_provider(AAuthMCPAuthProvider(settings))
     ctx.register_cli_command(
-        "aauth", "AAuth agent identity: enroll, status, daemon control",
+        "aauth", "AAuth agent identity in agentkey: enroll, import, sync, status",
         setup_fn=cli.setup,
         handler_fn=lambda args: _exit(cli.run(args, cli.Context(home=get_hermes_home(), settings=settings()))),
-        description="Manage this profile's AAuth agent identity and its signing daemon (hermes-aauthd).",
+        description="Manage this profile's AAuth identity, held by agentkeyd (the agentkey service).",
     )
 
 

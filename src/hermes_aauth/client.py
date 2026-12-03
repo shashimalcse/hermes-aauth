@@ -1,26 +1,29 @@
-"""The MCP client side: an ``httpx.Auth`` that has hermes-aauthd sign every request.
+"""The MCP client side: an ``httpx.Auth`` that has agentkeyd sign every request.
 
-Built by :func:`build_auth` for one MCP server, from the httpx module the MCP SDK uses (Hermes
-passes it in: ``httpx2`` on mcp 2.x). For every request the SDK sends (``initialize``, tool calls,
-the GET event stream, the closing DELETE, each redirect hop) it posts ``{method, url, headers,
-body}`` to the daemon's ``/v1/sign`` and adds the returned headers. On a 401 carrying
-``AAuth-Requirement`` or ``Signature-Error`` it asks ``/v1/challenge`` and, on ``retry``, signs
-again and resends once. The agent process never sees a key.
+agentkeyd (the ``agentkey`` service) holds the agent's keys and performs AAuth for an *identity*.
+Hermes never sees a key. For every request the MCP SDK sends (``initialize``, tool calls, the GET
+event stream, the closing DELETE, each redirect hop), this auth posts ``{method, url, headers,
+body}`` to ``/v1/identities/<identity>/aauth/sign-request`` and adds the returned headers. On a 401
+with ``AAuth-Requirement`` or ``Signature-Error`` it asks ``…/aauth/challenge`` and, on ``retry``,
+signs again and resends once.
 
-The daemon is found at ``<state>/aauthd.sock`` (``state`` defaults to ``$HERMES_HOME/aauth``).
-If nothing answers there, the client starts ``hermes-aauthd serve`` for that Hermes home in its
-own session (it outlives the agent process) and waits for it. The API token is read from
-``<state>/api-token`` and read again when the daemon rejects it, after a daemon restart.
+* **Identity:** ``hermes`` for the root Hermes home, ``hermes-<profile>`` for a profile.
+* **Client token:** ``$HERMES_HOME/aauth/agentkey.token`` (written by ``hermes aauth enroll`` /
+  ``import`` / ``sync``), read again when agentkeyd rejects it.
+* **Servers:** the first request adds this MCP server's configured URL to the identity's AAuth
+  servers (``agentkey aauth servers <identity> add <url>``); Hermes' config stays the source of
+  truth, and agentkeyd refuses any other URL.
+* **Start:** when nothing answers on agentkeyd's socket, ``agentkey start`` (it detaches itself).
 
-Settings come from the server's ``aauth:`` block, else the plugin's settings
-(``plugins.entries.aauth.settings``), else the defaults. Per-server config, all optional::
+Settings: a server's ``aauth:`` block, else the plugin's settings
+(``plugins.entries.aauth.settings``), else the defaults::
 
     auth: aauth
     aauth:
-      state: ~/.hermes/aauth        # the daemon's state folder
-      socket: <state>/aauthd.sock
-      token_file: <state>/api-token
-      autostart: true               # start the daemon when it is not running
+      identity: hermes                # default: from the profile
+      token_file: <HERMES_HOME>/aauth/agentkey.token
+      agentkey: /path/to/agentkey     # default: on PATH, else ~/go/bin/agentkey
+      autostart: true
 """
 
 from __future__ import annotations
@@ -29,9 +32,9 @@ import asyncio
 import base64
 import logging
 import os
+import shutil
 import subprocess
 import sys
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -39,27 +42,59 @@ from typing import Any, Mapping
 log = logging.getLogger(__name__)
 
 SIGNATURE_HEADERS = ("signature", "signature-input", "signature-key", "content-digest")
-TOKEN_HEADER = "X-Aauthd-Token"
-START_TIMEOUT = 15.0  # seconds: the daemon refreshes its agent token before it binds the socket
+CLIENT_NAME = "hermes"
 
 
 class AAuthError(RuntimeError):
-    """The daemon is unreachable or refused, or an AAuth challenge cannot be met."""
+    """agentkeyd is unreachable or refused, or an AAuth challenge cannot be met."""
+
+
+# --- where agentkey lives (mirrors agentkey's internal/paths) ----------------------------------
+
+def agentkey_data_dir() -> Path:
+    if os.environ.get("AGENTKEY_HOME"):
+        return Path(os.environ["AGENTKEY_HOME"]).expanduser().resolve()
+    home = Path.home()
+    if sys.platform == "darwin":
+        return home / "Library" / "Application Support" / "agentkey"
+    if sys.platform == "win32":
+        return Path(os.environ["LOCALAPPDATA"]) / "agentkey"
+    xdg = os.environ.get("XDG_DATA_HOME")
+    return (Path(xdg) if xdg else home / ".local" / "share") / "agentkey"
+
+
+def agentkey_socket() -> Path:
+    return agentkey_data_dir() / "agentkeyd.sock"
+
+
+def find_agentkey(configured: str | None = None) -> str | None:
+    """The agentkey binary: the configured path, else on PATH, else ``~/go/bin/agentkey``."""
+    if configured:
+        return str(Path(configured).expanduser())
+    found = shutil.which("agentkey")
+    if found:
+        return found
+    fallback = Path.home() / "go" / "bin" / "agentkey"
+    return str(fallback) if fallback.exists() else None
+
+
+def default_identity(hermes_home: Path) -> str:
+    """``hermes`` for a root home, ``hermes-<profile>`` for ``<root>/profiles/<profile>``."""
+    return f"hermes-{hermes_home.name}" if hermes_home.parent.name == "profiles" else "hermes"
 
 
 @dataclass(frozen=True)
 class Settings:
     hermes_home: Path
-    state: Path
+    identity: str
     socket: Path
     token_file: Path
+    agentkey: str | None
     autostart: bool
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], hermes_home: Path,
                     defaults: Mapping[str, Any] | None = None) -> "Settings":
-        """A server's ``aauth:`` block, over the plugin's settings (``defaults``), over the
-        built-in defaults."""
         opts = config.get("aauth") or {}
         if not isinstance(opts, Mapping):
             raise AAuthError("mcp_servers.<name>.aauth must be a mapping")
@@ -69,28 +104,47 @@ class Settings:
         def path(key: str, default: Path) -> Path:
             return Path(os.path.expanduser(str(merged[key]))) if merged.get(key) else default
 
-        state = path("state", hermes_home / "aauth")
-        return cls(hermes_home=hermes_home, state=state, socket=path("socket", state / "aauthd.sock"),
-                   token_file=path("token_file", state / "api-token"),
+        return cls(hermes_home=hermes_home,
+                   identity=str(merged.get("identity") or default_identity(hermes_home)),
+                   socket=path("socket", agentkey_socket()),
+                   token_file=path("token_file", hermes_home / "aauth" / "agentkey.token"),
+                   agentkey=find_agentkey(merged.get("agentkey")),
                    autostart=bool(merged.get("autostart", True)))
 
 
-class Daemon:
-    """Talks to one hermes-aauthd over its unix socket; starts it when needed."""
+def run_agentkey(settings: Settings, *args: str, timeout: float = 30.0) -> str:
+    """Run the agentkey CLI; return its output or raise AAuthError with its message."""
+    if not settings.agentkey:
+        raise AAuthError("agentkey is not installed (put it on PATH, or set the plugin's `agentkey` "
+                         "setting to its path)")
+    try:
+        res = subprocess.run([settings.agentkey, *args], capture_output=True, text=True, timeout=timeout,
+                             stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise AAuthError(f"agentkey {' '.join(args)}: {exc}") from exc
+    if res.returncode != 0:
+        raise AAuthError((res.stderr or res.stdout).strip() or f"agentkey {' '.join(args)} failed")
+    return res.stdout
 
-    def __init__(self, settings: Settings, httpx: Any) -> None:
+
+class Daemon:
+    """Talks to agentkeyd for one identity; starts it and syncs the server when needed."""
+
+    def __init__(self, settings: Settings, httpx: Any, server_url: str | None = None) -> None:
         self.settings = settings
         self._httpx = httpx
         self._client = None
         self._token: str | None = None
-        self._start_lock = asyncio.Lock()
+        self._server_url = server_url
+        self._synced = server_url is None
+        self._lock = asyncio.Lock()
 
     def _http(self):
         if self._client is None:
             # Its own client: never route daemon calls through the MCP client or a proxy.
             self._client = self._httpx.AsyncClient(
                 transport=self._httpx.AsyncHTTPTransport(uds=str(self.settings.socket)),
-                base_url="http://aauthd", timeout=10.0, trust_env=False)
+                base_url="http://agentkeyd", timeout=10.0, trust_env=False)
         return self._client
 
     def _read_token(self) -> str | None:
@@ -99,90 +153,59 @@ class Daemon:
         except OSError:
             return None
 
-    async def call(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def call(self, op: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if not self._synced:
+            await self._sync_server()
+        path = f"/v1/identities/{self.settings.identity}/aauth/{op}"
         for attempt in range(2):
             if self._token is None:
                 self._token = self._read_token()
+                if self._token is None:
+                    raise AAuthError(f"no agentkey client token at {self.settings.token_file} "
+                                     "(run: hermes aauth enroll, import or sync)")
             try:
-                res = await self._http().post(path, json=payload, headers={TOKEN_HEADER: self._token or ""})
+                res = await self._http().post(path, json=payload,
+                                              headers={"Authorization": f"AgentKey {self._token}"})
             except (self._httpx.ConnectError, OSError) as exc:  # no socket, or nobody listening
                 if attempt or not self.settings.autostart:
-                    raise AAuthError(f"hermes-aauthd is not running at {self.settings.socket}: {exc}") from exc
+                    raise AAuthError(f"agentkeyd is not running at {self.settings.socket}: {exc}") from exc
                 await self._start()
                 continue
-            if res.status_code == 401 and not attempt:  # the daemon restarted with a new token
+            if res.status_code == 401 and not attempt:  # a new grant replaced our token
                 self._token = None
                 continue
             data = res.json()
             if res.status_code != 200:
-                raise AAuthError(f"hermes-aauthd {path}: {data.get('error', res.status_code)}")
+                raise AAuthError(f"agentkeyd {op}: {data.get('error', res.status_code)}")
             return data
-        raise AAuthError(f"hermes-aauthd {path}: no answer")
+        raise AAuthError(f"agentkeyd {op}: no answer")
 
     async def _start(self) -> None:
-        async with self._start_lock:
-            if await asyncio.to_thread(self._answers):
-                return  # another request started it meanwhile
-            await asyncio.to_thread(start_daemon, self.settings)
-            self._token = None
+        async with self._lock:
+            await asyncio.to_thread(run_agentkey, self.settings, "start")
 
-    def _answers(self) -> bool:
-        import socket
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            s.connect(str(self.settings.socket))
-            return True
-        except OSError:
-            return False
-        finally:
-            s.close()
-
-
-def start_daemon(settings: Settings, timeout: float = START_TIMEOUT) -> None:
-    """Start ``hermes-aauthd serve`` for ``settings.hermes_home`` in its own session and wait
-    until its socket answers. Its output goes to ``<state>/aauthd.log``."""
-    if not (settings.state / "durable.key").exists():
-        raise AAuthError(f"no AAuth identity in {settings.state} (run: hermes-aauthd --state "
-                         f"{settings.state} enroll --ap <provider> --code <code> --name <agent>)")
-    log_path = settings.state / "aauthd.log"
-    # The package may come from a plugin folder rather than site-packages (a directory-plugin
-    # install puts only its dependencies in Hermes' environment): let the child find it the same way.
-    package_root = str(Path(__file__).resolve().parent.parent)
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join(p for p in (package_root, env.get("PYTHONPATH")) if p)
-    fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    try:
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "hermes_aauth.daemon", "--state", str(settings.state), "serve",
-             "--hermes-home", str(settings.hermes_home), "--socket", str(settings.socket)],
-            stdin=subprocess.DEVNULL, stdout=fd, stderr=fd, env=env, start_new_session=True, close_fds=True)
-    finally:
-        os.close(fd)
-    log.info("started hermes-aauthd (pid %d) for %s", proc.pid, settings.state)
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            raise AAuthError(f"hermes-aauthd exited with status {proc.returncode}; see {log_path}")
-        if settings.socket.exists() and settings.token_file.exists():
-            return
-        time.sleep(0.1)
-    raise AAuthError(f"hermes-aauthd did not start within {timeout:.0f}s; see {log_path}")
+    async def _sync_server(self) -> None:
+        async with self._lock:
+            if not self._synced:
+                await asyncio.to_thread(run_agentkey, self.settings, "aauth", "servers",
+                                        self.settings.identity, "add", str(self._server_url))
+                self._synced = True
 
 
 def build_auth(server_name: str, config: Mapping[str, Any], httpx: Any, hermes_home: Path,
                defaults: Mapping[str, Any] | None = None):
-    """An ``httpx.Auth`` (from ``httpx``, the MCP SDK's module) that signs via hermes-aauthd.
-    ``defaults`` are the plugin's settings (``state``, ``autostart``)."""
-    daemon = Daemon(Settings.from_config(config, hermes_home, defaults), httpx)
+    """An ``httpx.Auth`` (from ``httpx``, the MCP SDK's module) that signs via agentkeyd.
+    ``defaults`` are the plugin's settings."""
+    daemon = Daemon(Settings.from_config(config, hermes_home, defaults), httpx, config.get("url"))
 
-    class AAuthDaemonAuth(httpx.Auth):
+    class AAuthAgentKeyAuth(httpx.Auth):
         requires_request_body = True  # the signature covers Content-Digest of the exact body
 
         async def _sign(self, request) -> None:
             for name in SIGNATURE_HEADERS:
                 request.headers.pop(name, None)
             body = request.content
-            signed = await daemon.call("/v1/sign", {
+            signed = await daemon.call("sign-request", {
                 "method": request.method,
                 "url": str(request.url),
                 "headers": dict(request.headers.items()),
@@ -192,7 +215,7 @@ def build_auth(server_name: str, config: Mapping[str, Any], httpx: Any, hermes_h
                 request.headers[name] = value
 
         async def _challenge(self, request, response) -> dict[str, Any]:
-            return await daemon.call("/v1/challenge", {
+            return await daemon.call("challenge", {
                 "method": request.method,
                 "url": str(request.url),
                 "status": response.status_code,
@@ -220,4 +243,4 @@ def build_auth(server_name: str, config: Mapping[str, Any], httpx: Any, hermes_h
         def sync_auth_flow(self, request):
             raise AAuthError("auth: aauth supports the async MCP client only")
 
-    return AAuthDaemonAuth()
+    return AAuthAgentKeyAuth()

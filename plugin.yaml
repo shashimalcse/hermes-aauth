@@ -1,8 +1,8 @@
 name: aauth
-version: 0.1.0
+version: 0.2.0
 manifest_version: 2
 api_version: 1
-description: "AAuth agent identity for MCP: every request to an `auth: aauth` MCP server is signed by hermes-aauthd, a separate process that holds the agent's keys."
+description: "AAuth agent identity for MCP: every request to an `auth: aauth` MCP server is signed by agentkeyd, a separate service that holds the agent's keys."
 author: "shashimalcse"
 license: MIT
 homepage: https://github.com/shashimalcse/hermes-aauth
@@ -12,11 +12,15 @@ config_schema:
     type: str
     default: ""
     description: "Agent provider URL used by `hermes aauth enroll` when --provider is not given."
-  state:
+  identity:
     type: str
     default: ""
-    description: "Folder holding the agent's identity (durable key, enrollment). Empty: $HERMES_HOME/aauth."
+    description: "agentkey identity this profile signs as. Empty: hermes, or hermes-<profile>."
+  agentkey:
+    type: str
+    default: ""
+    description: "Path to the agentkey binary. Empty: on PATH, else ~/go/bin/agentkey."
   autostart:
     type: bool
     default: true
-    description: "Start hermes-aauthd on the first signed MCP request when it is not running."
+    description: "Start agentkeyd on the first signed MCP request when it is not running."
