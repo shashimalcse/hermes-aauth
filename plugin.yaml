@@ -7,3 +7,16 @@ author: "shashimalcse"
 license: MIT
 homepage: https://github.com/shashimalcse/hermes-aauth
 tags: [mcp, auth, aauth]
+config_schema:
+  provider:
+    type: str
+    default: ""
+    description: "Agent provider URL used by `hermes aauth enroll` when --provider is not given."
+  state:
+    type: str
+    default: ""
+    description: "Folder holding the agent's identity (durable key, enrollment). Empty: $HERMES_HOME/aauth."
+  autostart:
+    type: bool
+    default: true
+    description: "Start hermes-aauthd on the first signed MCP request when it is not running."

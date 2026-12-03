@@ -12,7 +12,8 @@ If nothing answers there, the client starts ``hermes-aauthd serve`` for that Her
 own session (it outlives the agent process) and waits for it. The API token is read from
 ``<state>/api-token`` and read again when the daemon rejects it, after a daemon restart.
 
-Per-server config (``mcp_servers.<name>``), all optional::
+Settings come from the server's ``aauth:`` block, else the plugin's settings
+(``plugins.entries.aauth.settings``), else the defaults. Per-server config, all optional::
 
     auth: aauth
     aauth:
@@ -55,18 +56,23 @@ class Settings:
     autostart: bool
 
     @classmethod
-    def from_config(cls, config: Mapping[str, Any], hermes_home: Path) -> "Settings":
+    def from_config(cls, config: Mapping[str, Any], hermes_home: Path,
+                    defaults: Mapping[str, Any] | None = None) -> "Settings":
+        """A server's ``aauth:`` block, over the plugin's settings (``defaults``), over the
+        built-in defaults."""
         opts = config.get("aauth") or {}
         if not isinstance(opts, Mapping):
             raise AAuthError("mcp_servers.<name>.aauth must be a mapping")
+        merged = {k: v for k, v in (defaults or {}).items() if v not in (None, "")}
+        merged.update({k: v for k, v in opts.items() if v not in (None, "")})
 
         def path(key: str, default: Path) -> Path:
-            return Path(os.path.expanduser(str(opts[key]))) if opts.get(key) else default
+            return Path(os.path.expanduser(str(merged[key]))) if merged.get(key) else default
 
         state = path("state", hermes_home / "aauth")
         return cls(hermes_home=hermes_home, state=state, socket=path("socket", state / "aauthd.sock"),
                    token_file=path("token_file", state / "api-token"),
-                   autostart=bool(opts.get("autostart", True)))
+                   autostart=bool(merged.get("autostart", True)))
 
 
 class Daemon:
@@ -163,9 +169,11 @@ def start_daemon(settings: Settings, timeout: float = START_TIMEOUT) -> None:
     raise AAuthError(f"hermes-aauthd did not start within {timeout:.0f}s; see {log_path}")
 
 
-def build_auth(server_name: str, config: Mapping[str, Any], httpx: Any, hermes_home: Path):
-    """An ``httpx.Auth`` (from ``httpx``, the MCP SDK's module) that signs via hermes-aauthd."""
-    daemon = Daemon(Settings.from_config(config, hermes_home), httpx)
+def build_auth(server_name: str, config: Mapping[str, Any], httpx: Any, hermes_home: Path,
+               defaults: Mapping[str, Any] | None = None):
+    """An ``httpx.Auth`` (from ``httpx``, the MCP SDK's module) that signs via hermes-aauthd.
+    ``defaults`` are the plugin's settings (``state``, ``autostart``)."""
+    daemon = Daemon(Settings.from_config(config, hermes_home, defaults), httpx)
 
     class AAuthDaemonAuth(httpx.Auth):
         requires_request_body = True  # the signature covers Content-Digest of the exact body

@@ -7,8 +7,8 @@ Specs: `draft-hardt-oauth-aauth-protocol-11`, `draft-hardt-aauth-bootstrap-02`,
 `draft-hardt-httpbis-signature-key-09`. HTTP message signing (RFC 9421 and the
 `Signature-Key` header) comes from [`aauth-signing`](https://pypi.org/project/aauth-signing/).
 
-Status: **phase 3**: the core, the `hermes-aauthd` daemon, and the Hermes plugin that signs MCP
-requests through it. The `hermes aauth` CLI comes in phase 4. It is a standalone package, not part of the Hermes tree, because
+Status: **phase 4**: the core, the `hermes-aauthd` daemon, the Hermes plugin that signs MCP
+requests through it, and the `hermes aauth` commands. It is a standalone package, not part of the Hermes tree, because
 Hermes' contributor rules ask for third-party integrations to ship as plugin repos.
 
 ## Modules
@@ -23,7 +23,8 @@ Hermes' contributor rules ask for third-party integrations to ship as plugin rep
 | `challenge` | Reads `AAuth-Requirement` and `Signature-Error` and decides: retry (with a fresh token or more components) or fail |
 | `daemon` | `hermes-aauthd`: holds the keys and serves the signing API on a unix socket (below) |
 | `client` | The `httpx.Auth` the MCP client uses: signs through the daemon, answers challenges, starts the daemon when it is not running |
-| `plugin` | The Hermes plugin: registers the `aauth` MCP auth provider |
+| `plugin` | The Hermes plugin: registers the `aauth` MCP auth provider and the `hermes aauth` commands |
+| `cli` | `hermes aauth enroll / status / start / stop / restart / logs / import / retire` |
 | `compat` | Works around an `aauth-signing` bug (below) |
 
 ## Use
@@ -60,13 +61,17 @@ Needs a Hermes with the MCP auth provider hook (`ctx.register_mcp_auth_provider`
    ```
 
    For development, link a checkout instead (`ln -s /path/to/hermes-aauth $HERMES_HOME/plugins/aauth`)
-   and run `hermes plugins enable aauth`. A pip install also works for processes on that
+   and run `hermes plugins enable aauth`. Hermes copies the plugin into its environment when it
+   is enabled, so after changing the checkout run `hermes plugins disable aauth` and
+   `hermes plugins enable aauth` again. A pip install also works for processes on that
    interpreter (entry point `aauth` in `hermes_agent.plugins`).
 
-2. Enroll once (creates the durable key in `$HERMES_HOME/aauth`):
+2. Enroll once (creates the durable key in `$HERMES_HOME/aauth`; the name defaults to the
+   profile's):
 
    ```bash
-   hermes-aauthd --state $HERMES_HOME/aauth enroll --ap https://ap.example --code <code> --name hermes
+   hermes aauth enroll --provider https://ap.example --code <code>
+   hermes aauth status
    ```
 
 3. Use it on an MCP server:
@@ -80,8 +85,27 @@ Needs a Hermes with the MCP auth provider hook (`ctx.register_mcp_auth_provider`
 
 The first request starts `hermes-aauthd` for that Hermes home, in its own session, with its log
 in `<state>/aauthd.log`. It signs for every `mcp_servers` entry with `auth: aauth` and re-reads
-the config when a new one appears. Optional per-server settings, under `aauth:`: `state` (the
-identity folder, default `$HERMES_HOME/aauth`), `socket`, `token_file`, `autostart` (default true).
+the config when a new one appears.
+
+Plugin settings (`hermes plugins config aauth`, stored in `plugins.entries.aauth.settings`):
+`provider` (the default for `enroll`), `state` (the identity folder, default `$HERMES_HOME/aauth`),
+`autostart` (default true). A server's own `aauth:` block overrides them, and also takes
+`socket` and `token_file`.
+
+### Commands
+
+| Command | Does |
+|---|---|
+| `hermes aauth enroll [--provider URL] --code CODE [--name NAME]` | Create the durable key and enroll it. Refuses when an identity exists |
+| `hermes aauth status` | Identity, provider, key thumbprint, daemon, token expiry, `auth: aauth` servers. Exits 1 when something is wrong |
+| `hermes aauth start / stop / restart` | Control the daemon (`restart` also means a new ephemeral key) |
+| `hermes aauth logs [-n N] [-f]` | The daemon's log |
+| `hermes aauth import DIR` | Move an existing identity (`durable.key`, `enrollment.json`) into this home: 0700 folder, 0600 files, never overwrites |
+| `hermes aauth retire [--yes]` | Stop the daemon and delete the identity. Local only: AAuth bootstrap has no revocation endpoint, so remove the enrollment at the provider too |
+
+Each profile has its own identity and daemon (`hermes -p work aauth enroll …`). Within one
+gateway serving several profiles, a profile never borrows another profile's `auth: aauth` MCP
+connection.
 
 ## The daemon
 
@@ -124,7 +148,7 @@ The unit tests cover keys, JWS, the naming JWT, signature encoding, signing (che
 rebuilding the RFC 9421 signature base), challenge decisions, the token cache, and the
 daemon (API guards, signing and challenges, the unix socket, enrollment, Hermes config), and
 the client (signing through a live daemon, challenge retries, token re-read after a restart,
-startup errors).
+startup errors), and every `hermes aauth` command.
 
 `scripts/interop.py` checks the core against the Go agent provider (built on
 [aauth-go](https://github.com/aauth-dev/aauth-go)'s `agentprovider`) and a Go notes MCP server
@@ -135,6 +159,13 @@ then `whoami`.
 python scripts/interop.py --code <one-time code> --state DIR   # first run: enroll
 python scripts/interop.py --state DIR                          # later runs: reuse the key
 ```
+
+## Known issues
+
+* **Two profiles with the plugin from different sources conflict.** Hermes' profiles share one
+  dependency environment, and two copies of the package (a linked checkout in one profile, a
+  Git install in another) collide on the name `hermes-aauth`. Hermes refuses the second enable
+  without breaking anything. Install it the same way in every profile.
 
 ## Known interop issues
 

@@ -39,6 +39,12 @@ class TokenCache:
             self._token, self._exp = res.agent_token, exp
             return self._token
 
+    @property
+    def expires_at(self) -> float | None:
+        """Expiry (epoch seconds) of the cached token, or None when none is cached. Never fetches."""
+        with self._lock:
+            return self._exp if self._token else None
+
     def invalidate(self) -> None:
         """Forget the token; the next get() refreshes (a resource said expired/revoked)."""
         with self._lock:

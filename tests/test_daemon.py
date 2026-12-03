@@ -55,9 +55,13 @@ def test_requires_api_token():
     assert status == 401
 
 
-def test_identity():
-    assert _call(_service(), "GET", "/v1/identity") == (
-        200, {"agent": "aauth:hermes@ap.example", "agent_provider": "https://ap.example"})
+def test_identity_reports_token_expiry_and_servers():
+    svc = _service()
+    status, out = _call(svc, "GET", "/v1/identity")
+    assert status == 200 and out == {"agent": "aauth:hermes@ap.example", "agent_provider": "https://ap.example",
+                                     "token_expires_at": None, "servers": [SERVER]}
+    _call(svc, "POST", "/v1/sign", {"method": "GET", "url": SERVER, "headers": {}})
+    assert _call(svc, "GET", "/v1/identity")[1]["token_expires_at"] == 4_000_000_000
 
 
 def test_sign_returns_signature_headers_and_ignores_client_copies():

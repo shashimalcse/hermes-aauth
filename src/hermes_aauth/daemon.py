@@ -13,6 +13,7 @@ State (``--state``, default ``$HERMES_HOME/aauth``, else ``~/.hermes/aauth``; mo
 * ``enrollment.json``  ``{"agent_provider": URL, "agent": "aauth:name@domain"}``
 * ``api-token``        a new random token on every ``serve``, 0600
 * ``aauthd.sock``      the API's unix socket, 0600
+* ``aauthd.pid``       the serving process, while it runs
 
 The ephemeral key lives in memory only; each ``serve`` makes a new one and gets an agent
 token bound to it through the two-key refresh.
@@ -22,7 +23,8 @@ as the Go aauthd::
 
     POST /v1/sign       {method, url, headers, body: base64|null} -> {headers}
     POST /v1/challenge  {method, url, status, headers}            -> {action: retry|fail, reason}
-    GET  /v1/identity                                             -> {agent, agent_provider}
+    GET  /v1/identity                                             -> {agent, agent_provider,
+                                                                       token_expires_at, servers}
 
 The daemon signs only for its MCP servers (same origin, that path or below): those given with
 ``--mcp``, plus, with ``--hermes-home``, every ``mcp_servers`` entry in that home's
@@ -169,7 +171,10 @@ class Service:
         return 200, {"action": d.action, "reason": d.reason}
 
     def _identity(self, _req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        return 200, {"agent": self.enrollment.agent, "agent_provider": self.enrollment.agent_provider}
+        with self._lock:
+            servers = [s.geturl() for s in self.servers]
+        return 200, {"agent": self.enrollment.agent, "agent_provider": self.enrollment.agent_provider,
+                     "token_expires_at": self.tokens.expires_at, "servers": servers}
 
     def _allowed(self, url: str) -> bool:
         if self._matches(url):
@@ -324,25 +329,38 @@ def bind_socket(path: Path, service: Service) -> _Server:
 
 # --- commands ------------------------------------------------------------------------
 
-def cmd_enroll(args: argparse.Namespace) -> int:
-    state: Path = args.state
+class EnrollError(RuntimeError):
+    pass
+
+
+def enroll(state: Path, provider: str, code: str, name: str) -> tuple[Enrollment, str]:
+    """Create the durable key in ``state`` and enroll it. Returns the enrollment and the key's
+    thumbprint URN. Refuses when a durable key exists; leaves no key behind when refused."""
     key_path = state / "durable.key"
     durable = keys.generate()
     try:
         keys.save(durable, key_path)
     except FileExistsError:
-        print(f"already enrolled: {key_path} exists (a new durable key means a new identity; "
-              "retire the old one first)", file=sys.stderr)
-        return 1
+        raise EnrollError(f"already enrolled: {key_path} exists (a new durable key means a new "
+                          "identity; retire the old one first)") from None
     try:
-        res = ProviderClient(args.ap).enroll(durable, {"enroll_code": args.code, "name": args.name})
+        res = ProviderClient(provider).enroll(durable, {"enroll_code": code, "name": name})
         agent = agent_identifier(res.agent_token)
     except (ProviderError, httpx.HTTPError, OSError) as exc:
         key_path.unlink()  # the provider never accepted this key: do not keep it
-        print(f"enrollment refused: {exc}", file=sys.stderr)
+        raise EnrollError(f"enrollment refused: {exc}") from exc
+    enrollment = Enrollment(agent_provider=provider, agent=agent)
+    enrollment.save(state)
+    return enrollment, keys.jkt_urn(keys.public_jwk(durable))
+
+
+def cmd_enroll(args: argparse.Namespace) -> int:
+    try:
+        enrollment, urn = enroll(args.state, args.ap, args.code, args.name)
+    except EnrollError as exc:
+        print(exc, file=sys.stderr)
         return 1
-    Enrollment(agent_provider=args.ap, agent=agent).save(state)
-    print(f"enrolled as {agent} at {args.ap}\ndurable key {keys.jkt_urn(keys.public_jwk(durable))}")
+    print(f"enrolled as {enrollment.agent} at {enrollment.agent_provider}\ndurable key {urn}")
     return 0
 
 
@@ -382,6 +400,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     sock_path: Path = args.socket or state / "aauthd.sock"
     server = bind_socket(sock_path, service)
     _write_private(state / "api-token", api_token)
+    pid_path = state / "aauthd.pid"
+    _write_private(pid_path, str(os.getpid()))
 
     def stop(*_):
         threading.Thread(target=server.shutdown, daemon=True).start()
@@ -396,6 +416,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     finally:
         server.server_close()
         sock_path.unlink(missing_ok=True)
+        pid_path.unlink(missing_ok=True)
         log.info("stopped")
     return 0
 
