@@ -9,6 +9,7 @@ The pieces an agent needs, independent of where they run:
 * :mod:`hermes_aauth.tokens`    agent-token cache on the wall clock (survives sleep)
 * :mod:`hermes_aauth.signer`    sign a request as the agent (jwt scheme)
 * :mod:`hermes_aauth.challenge` read AAuth-Requirement / Signature-Error and decide what to do
+* :mod:`hermes_aauth.daemon`    ``hermes-aauthd``: holds the keys, signs over a unix socket
 
 HTTP signing itself is aauth-signing's (RFC 9421 and the Signature-Key header).
 """

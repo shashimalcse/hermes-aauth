@@ -7,8 +7,8 @@ Specs: `draft-hardt-oauth-aauth-protocol-11`, `draft-hardt-aauth-bootstrap-02`,
 `draft-hardt-httpbis-signature-key-09`. HTTP message signing (RFC 9421 and the
 `Signature-Key` header) comes from [`aauth-signing`](https://pypi.org/project/aauth-signing/).
 
-Status: **phase 1**, the core only. The `hermes aauthd` daemon, the MCP client integration and the `hermes aauth` CLI
-come in later phases. It is a standalone package, not part of the Hermes tree, because
+Status: **phase 2**: the core and the `hermes-aauthd` daemon. The MCP client integration and
+the `hermes aauth` CLI come in later phases. It is a standalone package, not part of the Hermes tree, because
 Hermes' contributor rules ask for third-party integrations to ship as plugin repos.
 
 ## Modules
@@ -21,6 +21,7 @@ Hermes' contributor rules ask for third-party integrations to ship as plugin rep
 | `tokens` | Agent-token cache keyed on the token's `exp` claim and the wall clock, refreshed 5 minutes before expiry; `invalidate()` after `expired_jwt` / `revoked_jwt` |
 | `signer` | Signs a request as the agent (`Signature-Key: sig=jwt`). Covers `@method @authority @path signature-key`, plus `content-digest` and `content-type` when there is a body, plus any components a resource asks for |
 | `challenge` | Reads `AAuth-Requirement` and `Signature-Error` and decides: retry (with a fresh token or more components) or fail |
+| `daemon` | `hermes-aauthd`: holds the keys and serves the signing API on a unix socket (below) |
 | `compat` | Works around an `aauth-signing` bug (below) |
 
 ## Use
@@ -44,6 +45,44 @@ headers |= signer.sign("POST", url, headers, body, ephemeral, tokens.get())
 Endpoint paths default to aauth-go's (`/ap/token`, `/ap/refresh`). Bootstrap -02 leaves
 them to each provider, so pass `token_path` / `refresh_path` for another one.
 
+## The daemon
+
+```bash
+hermes-aauthd enroll --ap http://127.0.0.1:8070 --code <one-time code> --name hermes
+hermes-aauthd serve --mcp https://127.0.0.1:8443/mcp
+```
+
+The agent never holds a key. It sends each request it is about to make to the daemon, which
+returns the signature headers, and then sends the request itself. The daemon never talks to
+resources, only to the agent provider.
+
+State lives in `--state` (default `$HERMES_HOME/aauth`, else `~/.hermes/aauth`, mode 0700):
+`durable.key` (created only by `enroll`), `enrollment.json`, a new `api-token` on every
+`serve`, and the socket `aauthd.sock` (0600). The ephemeral key exists only in memory. The
+layout matches the Go aauthd's `~/.aauthd`, so `--state ~/.aauthd` takes over an existing
+identity.
+
+API, over the unix socket, each call with `X-Aauthd-Token`:
+
+| Call | Body | Answer |
+|---|---|---|
+| `POST /v1/sign` | `{method, url, headers, body: base64 or null}` | `{headers}` to add |
+| `POST /v1/challenge` | `{method, url, status, headers}` of a 401 | `{action: retry or fail, reason}` |
+| `GET /v1/identity` | | `{agent, agent_provider}` |
+
+It signs only for the `--mcp` servers (same origin, that path or below). A challenge's
+`invalid_input` adds the required components for that origin; `expired_jwt` and
+`revoked_jwt` drop the cached agent token.
+
+In Hermes (`mcp_servers.<name>`):
+
+```yaml
+auth: aauth
+aauth:
+  socket: ~/.hermes/aauth/aauthd.sock
+  token_file: ~/.hermes/aauth/api-token
+```
+
 ## Tests
 
 ```bash
@@ -51,7 +90,8 @@ pip install -e '.[dev]' && pytest
 ```
 
 The unit tests cover keys, JWS, the naming JWT, signature encoding, signing (checked by
-rebuilding the RFC 9421 signature base), challenge decisions and the token cache.
+rebuilding the RFC 9421 signature base), challenge decisions, the token cache, and the
+daemon: its API guards, signing and challenges, the unix socket, and enrollment.
 
 `scripts/interop.py` checks the core against the Go agent provider (built on
 [aauth-go](https://github.com/aauth-dev/aauth-go)'s `agentprovider`) and a Go notes MCP server
@@ -69,6 +109,8 @@ python scripts/interop.py --state DIR                          # later runs: reu
   the value an RFC 8941 Byte Sequence, which is standard base64. Strict verifiers such as
   aauth-go reject every such signature with `invalid_signature`. `compat.fix_signature_headers`
   re-encodes the value. To be reported upstream.
+* **aauth-signing refuses to cover `content-type` on a request without a body**; the MCP SDK
+  sends `Content-Type` on its bodiless GET stream and DELETE. `signer` covers it only with a body.
 * **aauth-go's TokenSource tracks expiry on Go's monotonic clock**, which stops while a Mac
   sleeps, so it kept presenting expired tokens after a sleep. `tokens.TokenCache` uses the
   token's `exp` and the wall clock instead.

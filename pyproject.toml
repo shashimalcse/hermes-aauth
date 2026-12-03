@@ -12,6 +12,9 @@ dependencies = [
   "http-sfv>=0.9.9",
 ]
 
+[project.scripts]
+hermes-aauthd = "hermes_aauth.daemon:main"
+
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 

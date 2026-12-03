@@ -2,7 +2,7 @@
 carrying the agent token, signed by the ephemeral key the token's cnf.jwk names.
 
 Covered: @method @authority @path signature-key, @query when there is a query,
-content-digest when there is a body, content-type when present, authorization when
+content-digest and content-type (when present) when there is a body, authorization when
 present, plus any components a resource asked for (``additional_signature_components``
 or an ``invalid_input`` challenge's ``required_input``).
 """
@@ -34,8 +34,10 @@ def sign(
     components: list[str] = []
     if body:
         components.append("content-digest")
-    if any(k.lower() == "content-type" for k in h):
-        components.append("content-type")
+        # Only with a body: aauth-signing refuses content-type on a bodiless request
+        # (the MCP SDK sends Content-Type on its GET stream and closing DELETE).
+        if any(k.lower() == "content-type" for k in h):
+            components.append("content-type")
     components.extend(c for c in extra_components if c not in components)
     out = sign_request(method.upper(), url, h, body or None, key, sig_scheme="jwt",
                        jwt=agent_token, additional_signature_components=components)
