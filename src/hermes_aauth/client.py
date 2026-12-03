@@ -22,8 +22,15 @@ Settings: a server's ``aauth:`` block, else the plugin's settings
     aauth:
       identity: hermes                # default: from the profile
       token_file: <HERMES_HOME>/aauth/agentkey.token
-      agentkey: /path/to/agentkey     # default: on PATH, else ~/go/bin/agentkey
+      agentkey: /path/to/agentkey     # default: found as below
+      agentkey_version: 0.7.0         # the npm release to run through npx
       autostart: true
+
+Finding agentkey: the ``agentkey`` setting, else ``agentkey`` on PATH, else the copy the npm package
+keeps (``<agentkey data>/bin/<version>/agentkey``), else ``npx --yes @shashimalcse/agentkey@<version>``
+with Hermes' own Node (or Node on PATH), else ``~/go/bin/agentkey``. With none of those, Hermes'
+package manager installs its Node (``pm.ensure("npm")``, as Hermes does for its other Node tools)
+and npx runs from it. The first npx run downloads the package, so it gets a longer timeout.
 """
 
 from __future__ import annotations
@@ -37,12 +44,16 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 log = logging.getLogger(__name__)
 
 SIGNATURE_HEADERS = ("signature", "signature-input", "signature-key", "content-digest")
 CLIENT_NAME = "hermes"
+AGENTKEY_PACKAGE = "@shashimalcse/agentkey"
+AGENTKEY_VERSION = "0.7.0"  # the agentkey release this plugin is tested with
+SUPPORTED_PLATFORMS = ("darwin", "linux")
+NPX_TIMEOUT = 180.0  # the first run downloads the package
 
 
 class AAuthError(RuntimeError):
@@ -67,15 +78,58 @@ def agentkey_socket() -> Path:
     return agentkey_data_dir() / "agentkeyd.sock"
 
 
-def find_agentkey(configured: str | None = None) -> str | None:
-    """The agentkey binary: the configured path, else on PATH, else ``~/go/bin/agentkey``."""
+def _is_npx(command: tuple[str, ...] | list[str] | None) -> bool:
+    return bool(command) and Path(command[0]).name.removesuffix(".cmd") == "npx"
+
+
+def _npx_command(npx: str, version: str) -> tuple[str, ...]:
+    return (npx, "--yes", f"{AGENTKEY_PACKAGE}@{version}")
+
+
+def _install_hermes_npx(explicit: bool) -> str:
+    """Have Hermes' package manager install its Node.js, and return its npx. Raises AAuthError when
+    this isn't running inside Hermes, or pm refuses or fails. ``explicit``: the user asked for it
+    (a ``hermes aauth`` command), not a background install."""
+    try:
+        import pm
+        from hermes_constants import find_node_executable
+    except ImportError as exc:
+        raise AAuthError("no Node.js to run agentkey with, and not running inside Hermes") from exc
+    try:
+        pm.ensure("npm", explicit=explicit)
+    except Exception as exc:
+        raise AAuthError(f"could not install Node.js through Hermes to run agentkey: {exc}") from exc
+    npx = find_node_executable("npx")
+    if not npx:
+        raise AAuthError("Hermes installed Node.js, but its npx wasn't found")
+    return npx
+
+
+def _hermes_npx() -> str | None:
+    """The npx of the Node that Hermes installed for itself, when this runs inside Hermes."""
+    try:
+        from hermes_constants import find_node_executable
+        return find_node_executable("npx")
+    except Exception:  # not inside Hermes, or Hermes has no Node yet
+        return None
+
+
+def find_agentkey(configured: str | None = None,
+                  version: str = AGENTKEY_VERSION) -> tuple[str, ...] | None:
+    """The command that runs agentkey (see the module docstring for the order), or None."""
     if configured:
-        return str(Path(configured).expanduser())
+        return (str(Path(configured).expanduser()),)
     found = shutil.which("agentkey")
     if found:
-        return found
+        return (found,)
+    copied = agentkey_data_dir() / "bin" / version / "agentkey"
+    if copied.is_file() and os.access(copied, os.X_OK):
+        return (str(copied),)
+    npx = _hermes_npx() or shutil.which("npx")
+    if npx:
+        return _npx_command(npx, version)
     fallback = Path.home() / "go" / "bin" / "agentkey"
-    return str(fallback) if fallback.exists() else None
+    return (str(fallback),) if fallback.exists() else None
 
 
 def default_identity(hermes_home: Path) -> str:
@@ -89,8 +143,13 @@ class Settings:
     identity: str
     socket: Path
     token_file: Path
-    agentkey: str | None
+    agentkey: tuple[str, ...] | None  # the command, e.g. ("/usr/local/bin/agentkey",) or npx's
     autostart: bool
+    agentkey_version: str = AGENTKEY_VERSION
+
+    @property
+    def via_npx(self) -> bool:
+        return _is_npx(self.agentkey)
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], hermes_home: Path,
@@ -104,22 +163,54 @@ class Settings:
         def path(key: str, default: Path) -> Path:
             return Path(os.path.expanduser(str(merged[key]))) if merged.get(key) else default
 
+        version = str(merged.get("agentkey_version") or AGENTKEY_VERSION)
         return cls(hermes_home=hermes_home,
                    identity=str(merged.get("identity") or default_identity(hermes_home)),
                    socket=path("socket", agentkey_socket()),
                    token_file=path("token_file", hermes_home / "aauth" / "agentkey.token"),
-                   agentkey=find_agentkey(merged.get("agentkey")),
-                   autostart=bool(merged.get("autostart", True)))
+                   agentkey=find_agentkey(merged.get("agentkey"), version),
+                   autostart=bool(merged.get("autostart", True)),
+                   agentkey_version=version)
 
 
-def run_agentkey(settings: Settings, *args: str, timeout: float = 30.0) -> str:
+def check_platform() -> None:
+    if sys.platform not in SUPPORTED_PLATFORMS:
+        raise AAuthError(f"AAuth through agentkey needs macOS or Linux (this is {sys.platform})")
+
+
+def agentkey_command(settings: Settings, *, explicit: bool = False,
+                     notify: Callable[[str], None] | None = None) -> tuple[list[str], dict[str, str] | None]:
+    """The argv prefix and environment for running agentkey. With no agentkey and no npx, Hermes'
+    pm installs its Node.js first. ``notify`` hears about slow first-time steps."""
+    check_platform()
+    notify = notify or log.info
+    command = settings.agentkey
+    if not command:
+        notify("agentkey isn't installed: installing Hermes' Node.js to run it with npx...")
+        try:
+            command = _npx_command(_install_hermes_npx(explicit), settings.agentkey_version)
+        except AAuthError as exc:
+            raise AAuthError(f"agentkey is not installed, and {exc} (install Node.js, or agentkey: "
+                             f"npm install -g {AGENTKEY_PACKAGE}, or set the plugin's `agentkey` "
+                             "setting to its path)") from exc
+    env = None
+    if _is_npx(command):
+        notify(f"Running {command[-1]} through npx (the first run downloads it)...")
+        # npx runs `node` from PATH; Hermes' own Node lives beside its npx and may not be on PATH.
+        env = dict(os.environ)
+        env["PATH"] = os.pathsep.join([str(Path(command[0]).parent), env.get("PATH", "")])
+    return list(command), env
+
+
+def run_agentkey(settings: Settings, *args: str, timeout: float = 30.0, explicit: bool = False,
+                 notify: Callable[[str], None] | None = None) -> str:
     """Run the agentkey CLI; return its output or raise AAuthError with its message."""
-    if not settings.agentkey:
-        raise AAuthError("agentkey is not installed (put it on PATH, or set the plugin's `agentkey` "
-                         "setting to its path)")
+    command, env = agentkey_command(settings, explicit=explicit, notify=notify)
+    if _is_npx(command):
+        timeout = max(timeout, NPX_TIMEOUT)
     try:
-        res = subprocess.run([settings.agentkey, *args], capture_output=True, text=True, timeout=timeout,
-                             stdin=subprocess.DEVNULL)
+        res = subprocess.run([*command, *args], capture_output=True, text=True, timeout=timeout,
+                             stdin=subprocess.DEVNULL, env=env)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise AAuthError(f"agentkey {' '.join(args)}: {exc}") from exc
     if res.returncode != 0:

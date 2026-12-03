@@ -99,3 +99,34 @@ def test_servers_come_from_hermes_config(tmp_path):
     (tmp_path / "config.yaml").write_text(CONFIG)
     assert cli.hermes_aauth_servers(tmp_path) == ["https://notes.example/mcp"]
     assert cli.hermes_aauth_servers(tmp_path / "missing") == []
+
+
+def test_interactive_runs_npx_with_a_notice(tmp_path, monkeypatch, capfd):
+    """Without a recorder, commands run the found agentkey command; npx gets a one-time notice."""
+    calls = tmp_path / "npx.calls"
+    npx = tmp_path / "node" / "npx"
+    npx.parent.mkdir()
+    npx.write_text(f'#!/bin/sh\necho "$@" >> {calls}\n')
+    npx.chmod(0o755)
+    monkeypatch.setattr(cli.client, "find_agentkey", lambda configured=None, version=None:
+                        (str(npx), "--yes", f"@shashimalcse/agentkey@{version}"))
+    ctx = cli.Context(home=tmp_path, settings={}, out=io.StringIO())
+    assert ctx.run_interactive("start") == 0
+    assert ctx.run_interactive("status", "hermes") == 0
+    assert calls.read_text().splitlines() == ["--yes @shashimalcse/agentkey@0.7.0 start",
+                                              "--yes @shashimalcse/agentkey@0.7.0 status hermes"]
+    assert capfd.readouterr().err.count("through npx") == 1
+
+
+def test_commands_install_hermes_node_explicitly(tmp_path, monkeypatch, capfd):
+    npx = tmp_path / "node" / "npx"
+    npx.parent.mkdir()
+    npx.write_text("#!/bin/sh\necho agentkey 0.7.0\n")
+    npx.chmod(0o755)
+    installs = []
+    monkeypatch.setattr(cli.client, "find_agentkey", lambda configured=None, version=None: None)
+    monkeypatch.setattr(cli.client, "_install_hermes_npx", lambda explicit: installs.append(explicit) or str(npx))
+    ctx = cli.Context(home=tmp_path, settings={}, out=io.StringIO())
+    assert ctx.run("version") == "agentkey 0.7.0\n"
+    assert installs == [True]
+    assert "installing Hermes' Node.js" in capfd.readouterr().err

@@ -19,7 +19,11 @@ config_schema:
   agentkey:
     type: str
     default: ""
-    description: "Path to the agentkey binary. Empty: on PATH, else ~/go/bin/agentkey."
+    description: "Path to the agentkey binary. Empty: on PATH, else the npm package's copy, else run it with npx, else ~/go/bin/agentkey."
+  agentkey_version:
+    type: str
+    default: "0.7.0"
+    description: "The @shashimalcse/agentkey release to run with npx when agentkey isn't installed."
   autostart:
     type: bool
     default: true

@@ -168,10 +168,111 @@ def test_no_daemon_and_no_autostart(tmp):
 
 
 def test_missing_agentkey_binary(tmp, monkeypatch):
-    monkeypatch.setattr(client, "find_agentkey", lambda configured=None: None)
+    monkeypatch.setattr(client, "find_agentkey", lambda configured=None, version=None: None)
     s = client.Settings.from_config({}, tmp)
-    with pytest.raises(client.AAuthError, match="not installed"):
+    with pytest.raises(client.AAuthError, match="not installed, and no Hermes in tests.*Node.js"):
         client.run_agentkey(s, "status")
+
+
+def test_no_agentkey_or_npx_installs_hermes_node(tmp, monkeypatch):
+    """With nothing found, Hermes' pm installs Node and npx runs agentkey; background calls aren't
+    explicit installs."""
+    calls = tmp / "npx.calls"
+    npx = str(_exe(tmp / "node" / "npx", f'#!/bin/sh\necho "$@" >> {calls}\n'))
+    installs = []
+    monkeypatch.setattr(client, "find_agentkey", lambda configured=None, version=None: None)
+    monkeypatch.setattr(client, "_install_hermes_npx", lambda explicit: installs.append(explicit) or npx)
+    s = client.Settings.from_config({}, tmp, {"agentkey_version": "0.7.1"})
+    notes = []
+    client.run_agentkey(s, "start", notify=notes.append)
+    assert installs == [False]
+    assert calls.read_text().splitlines() == ["--yes @shashimalcse/agentkey@0.7.1 start"]
+    assert "installing Hermes' Node.js" in notes[0] and "through npx" in notes[1]
+
+
+def test_unsupported_platform(tmp, monkeypatch):
+    s = client.Settings.from_config({"aauth": settings(tmp)}, tmp / "home")
+    monkeypatch.setattr(client.sys, "platform", "win32")
+    with pytest.raises(client.AAuthError, match="macOS or Linux"):
+        client.run_agentkey(s, "status")
+
+
+# --- finding agentkey ---------------------------------------------------------------------------
+
+@pytest.fixture
+def lookup(tmp, monkeypatch):
+    """An empty world: no agentkey or npx on PATH, no Hermes Node, an empty home and data dir."""
+    tmp = tmp.resolve()  # /tmp is a symlink on macOS; agentkey_data_dir() resolves
+    monkeypatch.setenv("PATH", str(tmp / "empty-path"))
+    monkeypatch.setenv("AGENTKEY_HOME", str(tmp / "data"))
+    monkeypatch.setenv("HOME", str(tmp / "user"))
+    monkeypatch.setattr(client, "_hermes_npx", lambda: None)
+    return tmp
+
+
+def _exe(path: Path, body: str = "#!/bin/sh\n") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body)
+    path.chmod(0o755)
+    return path
+
+
+def test_find_nothing(lookup):
+    assert client.find_agentkey() is None
+
+
+def test_find_configured_wins(lookup):
+    _exe(lookup / "empty-path" / "agentkey")
+    assert client.find_agentkey("~/bin/agentkey") == (str(lookup / "user" / "bin" / "agentkey"),)
+
+
+def test_find_on_path_before_the_npm_copy(lookup):
+    on_path = _exe(lookup / "empty-path" / "agentkey")
+    _exe(lookup / "data" / "bin" / "0.7.0" / "agentkey")
+    assert client.find_agentkey() == (str(on_path),)
+
+
+def test_find_the_npm_copy_of_the_pinned_version(lookup):
+    _exe(lookup / "empty-path" / "npx")
+    _exe(lookup / "data" / "bin" / "0.6.0" / "agentkey")
+    assert client.find_agentkey()[1:] == ("--yes", "@shashimalcse/agentkey@0.7.0")  # not 0.6.0's copy
+    copy = _exe(lookup / "data" / "bin" / "0.7.0" / "agentkey")
+    assert client.find_agentkey() == (str(copy),)
+
+
+def test_find_npx_prefers_hermes_node(lookup, monkeypatch):
+    path_npx = _exe(lookup / "empty-path" / "npx")
+    assert client.find_agentkey(version="0.8.1") == (str(path_npx), "--yes", "@shashimalcse/agentkey@0.8.1")
+    hermes_npx = str(_exe(lookup / "hermes" / "tools" / "node" / "bin" / "npx"))
+    monkeypatch.setattr(client, "_hermes_npx", lambda: hermes_npx)
+    assert client.find_agentkey()[0] == hermes_npx
+
+
+def test_find_go_bin_last(lookup):
+    go_bin = _exe(lookup / "user" / "go" / "bin" / "agentkey")
+    assert client.find_agentkey() == (str(go_bin),)
+    npx = _exe(lookup / "empty-path" / "npx")
+    assert client.find_agentkey()[0] == str(npx)
+
+
+def test_agentkey_version_setting(lookup):
+    _exe(lookup / "empty-path" / "npx")
+    s = client.Settings.from_config({}, lookup / "home", {"agentkey_version": "0.9.0"})
+    assert s.via_npx and s.agentkey[-1] == "@shashimalcse/agentkey@0.9.0"
+
+
+def test_run_through_npx(lookup):
+    """npx gets the package and args, a longer timeout, and its own folder (Hermes' Node) on PATH."""
+    calls = lookup / "npx.calls"
+    _exe(lookup / "hermes-node" / "npx", f'#!/bin/sh\necho "$@" >> {calls}\necho "PATH=$PATH" >> {calls}\n')
+    npx = str(lookup / "hermes-node" / "npx")
+    s = client.Settings(hermes_home=lookup, identity="hermes", socket=lookup / "s", token_file=lookup / "t",
+                        agentkey=(npx, "--yes", "@shashimalcse/agentkey@0.7.0"), autostart=True)
+    assert s.via_npx
+    client.run_agentkey(s, "start")
+    args, path = calls.read_text().splitlines()
+    assert args == "--yes @shashimalcse/agentkey@0.7.0 start"
+    assert path.startswith(f"PATH={lookup / 'hermes-node'}{client.os.pathsep}")
 
 
 def test_settings_identity_and_precedence(tmp):

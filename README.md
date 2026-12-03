@@ -16,8 +16,19 @@ Specs: `draft-hardt-oauth-aauth-protocol-11`, `draft-hardt-aauth-bootstrap-02`,
 
 * A Hermes with the MCP auth provider hook (`ctx.register_mcp_auth_provider`), today the
   [`aauth` branch of the fork](https://github.com/shashimalcse/hermes-agent/tree/aauth).
-* The `agentkey` binary, built from source (`go install ./cmd/agentkey` in an agentkey checkout):
-  on `PATH`, at `~/go/bin/agentkey`, or named by the plugin's `agentkey` setting.
+* macOS 13 or later, or Linux.
+* agentkey. Nothing to install by hand: when `agentkey` isn't on `PATH`, the plugin runs the
+  [npm package](https://www.npmjs.com/package/@shashimalcse/agentkey) with
+  `npx --yes @shashimalcse/agentkey@0.7.0`. It uses Hermes' own Node.js, or Node.js on `PATH`; with
+  neither, Hermes' package manager installs its Node.js first (about 31 MB), as it does for Hermes'
+  other Node tools. The first run downloads agentkey (about 14 MB); the package then keeps its own
+  copy in agentkey's data folder, which the plugin uses from then on. To install agentkey yourself
+  instead, use `npm install -g @shashimalcse/agentkey` or agentkey's
+  [install script](https://github.com/shashimalcse/agentkey/blob/main/docs/install.md).
+
+  The plugin looks for agentkey in this order: its `agentkey` setting; `agentkey` on `PATH`; the
+  npm package's copy (`<agentkey data>/bin/<version>/agentkey`); npx; `~/go/bin/agentkey`;
+  npx from Node.js that Hermes installs.
 
 ## Use it
 
@@ -74,7 +85,8 @@ own `aauth:` block overrides them:
 |---|---|
 | `provider` | none; the default for `enroll --provider` |
 | `identity` | `hermes`, or `hermes-<profile>` |
-| `agentkey` | `agentkey` on `PATH`, else `~/go/bin/agentkey` |
+| `agentkey` | found as in [Needs](#needs) |
+| `agentkey_version` | `0.7.0`: the npm release to run with npx |
 | `autostart` | `true`: start agentkeyd on the first signed request |
 
 A server's block also takes `token_file` and `socket`.

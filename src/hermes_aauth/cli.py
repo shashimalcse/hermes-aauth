@@ -55,18 +55,25 @@ class Context:
     def s(self) -> client.Settings:
         return client.Settings.from_config({}, self.home, self.settings)
 
+    notified: set[str] = field(default_factory=set, init=False)
+
+    def _notice(self, text: str) -> None:
+        """Say each slow first-time step once (installing Node, npx's download)."""
+        if text not in self.notified:
+            self.notified.add(text)
+            print(text, file=sys.stderr)
+
     def run(self, *args: str) -> str:
         if self.agentkey is not None:
             return self.agentkey(*args)
-        return client.run_agentkey(self.s, *args)
+        return client.run_agentkey(self.s, *args, explicit=True, notify=self._notice)
 
     def run_interactive(self, *args: str) -> int:
         """Run agentkey attached to the terminal (prompts, live output); return its exit status."""
         if self.interactive is not None:
             return self.interactive(*args)
-        if not self.s.agentkey:
-            raise CommandError("agentkey is not installed")
-        return subprocess.call([self.s.agentkey, *args])
+        command, env = client.agentkey_command(self.s, explicit=True, notify=self._notice)
+        return subprocess.call([*command, *args], env=env)
 
     def say(self, text: str = "") -> None:
         print(text, file=self.out)
