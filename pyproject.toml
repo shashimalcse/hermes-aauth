@@ -10,10 +10,14 @@ dependencies = [
   "cryptography>=41",
   "httpx>=0.27",
   "http-sfv>=0.9.9",
+  "pyyaml>=6",              # hermes-aauthd reads Hermes' config.yaml
 ]
 
 [project.scripts]
 hermes-aauthd = "hermes_aauth.daemon:main"
+
+[project.entry-points."hermes_agent.plugins"]
+aauth = "hermes_aauth.plugin"   # registers the `aauth` MCP auth provider
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]

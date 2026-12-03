@@ -1,0 +1,9 @@
+name: aauth
+version: 0.1.0
+manifest_version: 2
+api_version: 1
+description: "AAuth agent identity for MCP: every request to an `auth: aauth` MCP server is signed by hermes-aauthd, a separate process that holds the agent's keys."
+author: "shashimalcse"
+license: MIT
+homepage: https://github.com/shashimalcse/hermes-aauth
+tags: [mcp, auth, aauth]

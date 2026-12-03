@@ -1,7 +1,7 @@
 """hermes-aauthd: the process that holds the agent's AAuth keys and signs for its MCP client.
 
     hermes-aauthd enroll --ap URL --code CODE --name NAME [--state DIR]
-    hermes-aauthd serve  --mcp URL [--mcp URL ...]   [--state DIR] [--socket PATH]
+    hermes-aauthd serve  [--hermes-home DIR] [--mcp URL ...] [--state DIR] [--socket PATH]
 
 The agent (Hermes gateway, CLI, web UI) never holds a key. It sends each request it is
 about to make to this daemon, which returns the signature headers; the agent sends the
@@ -24,8 +24,10 @@ as the Go aauthd::
     POST /v1/challenge  {method, url, status, headers}            -> {action: retry|fail, reason}
     GET  /v1/identity                                             -> {agent, agent_provider}
 
-The daemon signs only for the MCP servers given with ``--mcp`` (same origin, that path
-or below).
+The daemon signs only for its MCP servers (same origin, that path or below): those given with
+``--mcp``, plus, with ``--hermes-home``, every ``mcp_servers`` entry in that home's
+``config.yaml`` with ``auth: aauth``. The config is read again when a request names a URL not on
+the list and the file has changed, so a newly added server needs no restart.
 """
 
 from __future__ import annotations
@@ -104,13 +106,15 @@ class Service:
         tokens: TokenCache,
         servers: list[str],
         api_token: str,
+        reload: Callable[[], list[str] | None] | None = None,
     ) -> None:
         self.enrollment = enrollment
         self.ephemeral = ephemeral
         self.tokens = tokens
         self.servers = [_parse_server(s) for s in servers]
-        if not self.servers:
-            raise ValueError("no MCP servers configured (--mcp)")
+        self._reload = reload  # returns a new server list, or None when nothing changed
+        if not self.servers and reload is None:
+            raise ValueError("no MCP servers configured (--mcp or --hermes-home)")
         self.api_token = api_token
         self._lock = threading.Lock()
         self._extra: dict[str, list[str]] = {}  # origin -> components a resource asked for
@@ -168,6 +172,18 @@ class Service:
         return 200, {"agent": self.enrollment.agent, "agent_provider": self.enrollment.agent_provider}
 
     def _allowed(self, url: str) -> bool:
+        if self._matches(url):
+            return True
+        if self._reload is not None:
+            fresh = self._reload()
+            if fresh is not None:
+                with self._lock:
+                    self.servers = [_parse_server(s) for s in fresh]
+                log.info("MCP servers: %s", ", ".join(fresh) or "(none)")
+                return self._matches(url)
+        return False
+
+    def _matches(self, url: str) -> bool:
         u = urlsplit(url)
         return any(u.scheme == s.scheme and u.netloc == s.netloc and u.path.startswith(s.path)
                    for s in self.servers)
@@ -203,6 +219,42 @@ def _describe_rpc(body: bytes | None) -> str:
         return f"{m.get('method', '')} {(m.get('params') or {}).get('name', '')}".strip()
     except (ValueError, AttributeError):
         return "(non-JSON-RPC body)"
+
+
+# --- Hermes config ---------------------------------------------------------------------
+
+def hermes_aauth_servers(hermes_home: Path) -> list[str]:
+    """URLs of the ``mcp_servers`` in ``<hermes_home>/config.yaml`` that use ``auth: aauth``."""
+    import yaml
+    try:
+        config = yaml.safe_load((hermes_home / "config.yaml").read_text()) or {}
+    except FileNotFoundError:
+        return []
+    servers = config.get("mcp_servers") or {}
+    return [str(c["url"]) for c in servers.values()
+            if isinstance(c, dict) and str(c.get("auth") or "").strip().lower() == "aauth" and c.get("url")]
+
+
+class ConfigWatch:
+    """Re-reads the Hermes config's aauth servers when the file has changed (None otherwise)."""
+
+    def __init__(self, hermes_home: Path, extra: list[str]) -> None:
+        self.path = hermes_home / "config.yaml"
+        self.home, self.extra = hermes_home, list(extra)
+        self._mtime: float | None = None
+
+    def current(self) -> list[str]:
+        self._mtime = self._stat()
+        return self.extra + [u for u in hermes_aauth_servers(self.home) if u not in self.extra]
+
+    def __call__(self) -> list[str] | None:
+        return self.current() if self._stat() != self._mtime else None
+
+    def _stat(self) -> float | None:
+        try:
+            return self.path.stat().st_mtime
+        except FileNotFoundError:
+            return None
 
 
 # --- HTTP over a unix socket -----------------------------------------------------
@@ -312,8 +364,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     tokens = TokenCache(fetch)
     api_token = secrets.token_hex(32)
-    service = Service(enrollment=enrollment, ephemeral=ephemeral, tokens=tokens,
-                      servers=args.mcp, api_token=api_token)
+    servers, watch = list(args.mcp or []), None
+    if args.hermes_home:
+        watch = ConfigWatch(args.hermes_home.expanduser(), servers)
+        servers = watch.current()
+    try:
+        service = Service(enrollment=enrollment, ephemeral=ephemeral, tokens=tokens,
+                          servers=servers, api_token=api_token, reload=watch)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 1
     try:
         tokens.get()
     except Exception as exc:  # keep serving: /v1/sign retries and reports 503 meanwhile
@@ -328,8 +388,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGHUP, stop)  # its terminal closed: still remove the socket
     log.info("aauthd for %s (provider %s) on %s; signing for %s",
-             enrollment.agent, enrollment.agent_provider, sock_path, ", ".join(args.mcp))
+             enrollment.agent, enrollment.agent_provider, sock_path, ", ".join(servers) or "(none yet)")
     try:
         server.serve_forever()
     finally:
@@ -351,8 +412,10 @@ def main(argv: list[str] | None = None) -> int:
     e.set_defaults(func=cmd_enroll)
 
     s = sub.add_parser("serve", help="serve the signing API on a unix socket")
-    s.add_argument("--mcp", action="append", required=True, metavar="URL",
+    s.add_argument("--mcp", action="append", metavar="URL",
                    help="an MCP server URL the daemon may sign for (repeatable)")
+    s.add_argument("--hermes-home", type=Path, default=None,
+                   help="also sign for this Hermes home's mcp_servers with auth: aauth")
     s.add_argument("--socket", type=Path, default=None, help="socket path (default: <state>/aauthd.sock)")
     s.set_defaults(func=cmd_serve)
 
