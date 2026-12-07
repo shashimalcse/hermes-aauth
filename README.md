@@ -32,6 +32,12 @@ Specs: `draft-hardt-oauth-aauth-protocol-11`, `draft-hardt-aauth-bootstrap-02`,
 
 ## Use it
 
+### Enroll from the Hermes dashboard
+
+Enable this plugin, open `hermes dashboard`, and select **Agent identity**. Paste the invitation from your AAuth provider and choose **Set up identity**. Hermes shows the enrolled identity and its durable key store. If the client grant is missing, choose **Finish setup** to restore it without another invitation.
+
+An invitation is an HTTPS provider URL with a `#code=...` fragment containing the URL-encoded one-time code. For a local demo, a loopback provider such as `http://127.0.0.1:8070#code=YOUR_CODE` also works. Configure resources separately using the MCP steps below.
+
 1. Install the plugin:
 
    ```bash

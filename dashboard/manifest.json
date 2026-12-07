@@ -1,0 +1,10 @@
+{
+  "name": "aauth",
+  "label": "Agent identity",
+  "description": "Set up the AAuth identity for this Hermes profile.",
+  "icon": "Key",
+  "version": "0.2.0",
+  "tab": { "path": "/agent-identity" },
+  "entry": "dist/index.js",
+  "api": "plugin_api.py"
+}
